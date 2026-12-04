@@ -3,6 +3,9 @@
 Drives the real adapter with the real GatewayRunner authorization callback wired as startup wires it;
 only the daemon WebSocket write is stubbed.
 """
+import asyncio
+import copy
+
 import pytest
 
 from gateway.config import GatewayConfig, Platform, PlatformConfig
@@ -115,3 +118,126 @@ async def test_unknown_chat_or_unwired_check_receives_nothing(simplex):
     await _descr_ready(adapter, _chat_item(OWNER, file_id=42, file_name="doc.pdf"), 42)
 
     assert sent == []
+
+
+def _image_item(contact_id, *, file_id, file_name="photo.jpg", text=""):
+    """A photo whose chat item arrives before its XFTP download finishes: no fileSource yet."""
+    item = _chat_item(contact_id, file_id=file_id, file_name=file_name, msg_type="image", text=text)
+    return item
+
+
+@pytest.mark.asyncio
+async def test_image_without_its_download_is_deferred_instead_of_dropped(simplex):
+    adapter, sent, events = simplex
+
+    await adapter._handle_event({"resp": {"type": "newChatItems", "chatItems": [
+        _image_item(OWNER, file_id=51)]}})
+
+    assert sent == ["/freceive 51"]          # the gateway fetches the file itself
+    assert events == []                       # nothing reaches the agent without the attachment
+    assert 51 in adapter._pending_file_transfers
+
+
+@pytest.mark.asyncio
+async def test_deferred_image_is_delivered_once_the_transfer_completes(simplex, tmp_path):
+    adapter, _sent, events = simplex
+    item = _image_item(OWNER, file_id=61, text="was ist das?")
+    await adapter._handle_event({"resp": {"type": "newChatItems", "chatItems": [item]}})
+
+    photo = tmp_path / "photo.jpg"
+    photo.write_bytes(b"\xff\xd8\xff\xd9")
+    done = copy.deepcopy(item)
+    done["chatItem"]["file"]["fileSource"] = {"filePath": str(photo)}
+    await adapter._handle_event({"resp": {
+        "type": "rcvFileComplete", "rcvFileTransfer": {"fileId": 61}, "chatItem": done}})
+
+    assert len(events) == 1
+    assert events[0].text == "was ist das?"
+    assert events[0].media_urls == [str(photo)]
+    assert events[0].media_types == ["image/jpg"]
+    assert events[0].message_type.value == "photo"
+    assert 61 not in adapter._pending_file_transfers
+    assert 61 not in adapter._pending_file_timeouts
+
+
+@pytest.mark.asyncio
+async def test_path_pointing_at_a_file_still_downloading_is_not_delivered(simplex, tmp_path):
+    """rcvInvitation fills fileSource.filePath before the bytes land (issue #55180, 2026-11-17):
+    an existing path is not a delivered file, so the item must stay deferred."""
+    adapter, sent, events = simplex
+    target = tmp_path / "incoming.jpg"
+    target.write_bytes(b"")  # parked at 0 bytes while the download runs
+    item = _image_item(OWNER, file_id=57)
+    item["chatItem"]["file"]["fileSource"] = {"filePath": str(target)}
+
+    await adapter._handle_event({"resp": {"type": "newChatItems", "chatItems": [item]}})
+
+    assert sent == ["/freceive 57"]
+    assert events == []
+    assert 57 in adapter._pending_file_transfers
+
+
+@pytest.mark.asyncio
+async def test_completion_path_is_read_from_rcv_file_transfer_too(simplex, tmp_path):
+    """Some daemon versions report the path on the transfer and leave the chat item's file block bare."""
+    adapter, _sent, events = simplex
+    item = _image_item(OWNER, file_id=71)
+    await adapter._handle_event({"resp": {"type": "newChatItems", "chatItems": [item]}})
+
+    png = tmp_path / "x.png"
+    png.write_bytes(b"\x89PNG\r\n")
+    await adapter._handle_event({"resp": {
+        "type": "rcvFileComplete", "rcvFileTransfer": {"fileId": 71, "fileSource": {"filePath": str(png)}}}})
+
+    assert [e.media_urls for e in events] == [[str(png)]]
+
+
+@pytest.mark.asyncio
+async def test_completion_that_overtakes_the_chat_item_still_delivers(simplex, tmp_path):
+    """Downloads start on rcvFileDescrReady, so a small file can complete before its chat item
+    arrives; that completion carries the whole item and must deliver it."""
+    adapter, _sent, events = simplex
+    photo = tmp_path / "early.jpg"
+    photo.write_bytes(b"\xff\xd8\xff\xd9")
+    item = _image_item(OWNER, file_id=63, text="früh da")
+    item["chatItem"]["file"]["fileSource"] = {"filePath": str(photo)}
+
+    await adapter._handle_event({"resp": {"type": "rcvFileComplete",
+                                          "rcvFileTransfer": {"fileId": 63}, "chatItem": item}})
+
+    assert [e.media_urls for e in events] == [[str(photo)]]
+    assert events[0].text == "früh da"
+
+    # the now-late chat item must not deliver the same file a second time
+    await adapter._handle_event({"resp": {"type": "newChatItems", "chatItems": [
+        _image_item(OWNER, file_id=63, text="früh da")]}})
+    assert len(events) == 1
+    assert adapter._pending_file_transfers == {}
+
+
+@pytest.mark.asyncio
+async def test_transfer_that_never_completes_still_delivers_the_text(simplex):
+    adapter, _sent, events = simplex
+    adapter._file_wait_seconds = 0.05
+    adapter._enqueue_text_event = lambda event: events.append(event)
+
+    await adapter._handle_event({"resp": {"type": "newChatItems", "chatItems": [
+        _image_item(OWNER, file_id=81, text="nur text")]}})
+    assert events == []
+    await asyncio.sleep(0.25)
+
+    assert [e.text for e in events] == ["nur text"]
+    assert events[0].media_urls == []
+    assert 81 not in adapter._pending_file_transfers
+
+
+@pytest.mark.asyncio
+async def test_unauthorized_file_is_neither_requested_nor_deferred(simplex):
+    adapter, sent, events = simplex
+
+    await adapter._handle_event({"resp": {"type": "newChatItems", "chatItems": [
+        _image_item(STRANGER, file_id=91)]}})
+
+    assert sent == []
+    assert adapter._pending_file_transfers == {}
+    assert [e.media_urls for e in events] == [[]]  # text still dispatched so the runner can deny/pair

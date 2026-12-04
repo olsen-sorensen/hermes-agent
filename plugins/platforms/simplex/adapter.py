@@ -17,6 +17,7 @@ import logging
 import os
 import random
 import re
+import tempfile
 import time
 from datetime import datetime, timezone, UTC
 from pathlib import Path
@@ -142,6 +143,16 @@ class SimplexAdapter(BasePlatformAdapter):
         self._pending_corr_ids: set = set()  # cosmetic echo filter: corrIds we minted, bounded
         self._max_pending_corr = 200
         self._pending_file_transfers: dict[int, dict] = {}  # awaiting rcvFileComplete, by fileId
+        self._pending_file_timeouts: dict[int, asyncio.Task] = {}  # bounded wait per deferred file
+        self._requested_files: set = set()  # fileIds we already told the daemon to fetch
+        self._max_requested_files = 200
+        # A file can reach the agent through both rcvFileComplete and the chat item, in either
+        # order; remember what was delivered so the second event is a no-op.
+        self._delivered_files: dict[str, None] = {}
+        self._max_delivered_files = 500
+        # A transfer that never reports completion must not swallow the message: after this
+        # many seconds the item is delivered without its attachment.
+        self._file_wait_seconds = float(os.getenv("HERMES_SIMPLEX_FILE_WAIT_SECONDS", "45"))
         self._pending_responses: dict[str, asyncio.Future] = {}  # awaited command replies
         self._corr_counter = 0
         # SimpleX has no client-side split, so the split delay equals the plain one.
@@ -191,6 +202,10 @@ class SimplexAdapter(BasePlatformAdapter):
         self._pending_text_batch_tasks.clear()
         self._pending_text_batches.clear()
         self._pending_responses.clear()
+        for task in self._pending_file_timeouts.values():
+            task.cancel()
+        self._pending_file_timeouts.clear()
+        self._pending_file_transfers.clear()
         self._mark_disconnected()
         logger.info("SimpleX: disconnected")
 
@@ -294,7 +309,7 @@ class SimplexAdapter(BasePlatformAdapter):
                 logger.debug("SimpleX: not receiving fileId=%s from an unauthorized sender", file_id)
                 return
             logger.debug("SimpleX: rcvFileDescrReady for fileId=%s — sending /freceive", file_id)
-            await self._send_fire_and_forget(f"/freceive {file_id}")
+            await self._request_file(file_id)
 
     async def _on_new_chat_items(self, resp: dict) -> None:
         chat_items = resp.get("chatItems", []) or []
@@ -304,21 +319,150 @@ class SimplexAdapter(BasePlatformAdapter):
     async def _on_new_chat_item(self, resp: dict) -> None:  # singular variant from some daemon versions
         await self._safe_handle_chat_item(resp, "SimpleX: error processing chat item")
 
+    @staticmethod
+    def _file_transfer_details(resp: dict) -> tuple[Optional[int], Optional[str], str]:
+        """``(fileId, local path, fileName)`` from an rcvFileComplete / rcvFileDescrReady event.
+
+        The daemon reports a transfer twice — as ``rcvFileTransfer`` and as the chat item's ``file``
+        block — and only sometimes fills in ``fileSource.filePath``. Read every place a path has
+        been observed instead of trusting one shape."""
+        transfer = resp.get("rcvFileTransfer", {}) or {}
+        item_file = (((resp.get("chatItem", {}) or {}).get("chatItem", {}) or {}).get("file", {}) or {})
+        if not isinstance(transfer, dict):
+            transfer = {}
+        if not isinstance(item_file, dict):
+            item_file = {}
+        file_id = item_file.get("fileId", transfer.get("fileId"))
+        file_path = None
+        for source in (transfer.get("fileSource"), item_file.get("fileSource")):
+            if isinstance(source, dict) and source.get("filePath"):
+                file_path = source["filePath"]
+                break
+        return file_id, file_path, (item_file.get("fileName") or transfer.get("fileName") or "")
+
+    @staticmethod
+    def _file_key(chat_item: dict, file_id) -> str:
+        """Delivery key: the daemon is not documented to make ``fileId`` unique across
+        conversations, so scope it by the chat the item belongs to."""
+        chat_info = chat_item.get("chatInfo", {}) or {}
+        if chat_info.get("type") == "group":
+            chat_ref = str((chat_info.get("groupInfo", {}) or {}).get("groupId", ""))
+        else:
+            chat_ref = str((chat_info.get("contact", {}) or {}).get("contactId", ""))
+        return f"{chat_ref}:{file_id}"
+
+    def _remember_delivered(self, chat_item: dict, file_id) -> None:
+        key = self._file_key(chat_item, file_id)
+        self._delivered_files[key] = None
+        for _ in range(len(self._delivered_files) - self._max_delivered_files):
+            self._delivered_files.pop(next(iter(self._delivered_files)))
+
+    @staticmethod
+    def _file_ready(file_path: Optional[str]) -> bool:
+        """A populated ``fileSource.filePath`` is not a delivered file.
+
+        The daemon writes the path as soon as the transfer is invited (``fileStatus: rcvInvitation``)
+        while the bytes are still arriving, so a path alone can point at a missing or 0-byte file.
+        Anything not on disk yet is treated as "download still running"."""
+        if not file_path:
+            return False
+        try:
+            return Path(file_path).is_file() and Path(file_path).stat().st_size > 0
+        except OSError:
+            return False
+
     async def _on_rcv_file_complete(self, resp: dict) -> None:
         """Deliver a chat item deferred until its file transfer completed."""
-        chat_item_data = (resp.get("chatItem", {}) or {}).get("chatItem", {}) or {}
-        file_info = chat_item_data.get("file", {}) or {}
-        file_id = file_info.get("fileId") if isinstance(file_info, dict) else None
-        if file_id is None or file_id not in self._pending_file_transfers:
+        file_id, file_path, file_name = self._file_transfer_details(resp)
+        if file_id is None:
             return
-        pending = self._pending_file_transfers.pop(file_id)
-        file_source = file_info.get("fileSource", {}) or {}
-        file_path = file_source.get("filePath") if isinstance(file_source, dict) else None
-        if file_path:
-            pending_item_data = pending.get("chatItem", {}) or {}
-            pending_item_data.setdefault("file", {})["fileSource"] = {"filePath": file_path}
-            pending["chatItem"] = pending_item_data
-            await self._safe_handle_chat_item(pending, "SimpleX: error processing deferred file message")
+        timeout = self._pending_file_timeouts.pop(file_id, None)
+        if timeout is not None:
+            timeout.cancel()
+        pending = self._pending_file_transfers.pop(file_id, None)
+        if pending is None:
+            # The completion can overtake the chat item it belongs to: downloads start on
+            # rcvFileDescrReady, so a small file finishes before newChatItems arrives. The event
+            # carries the whole chat item, path included — deliver that instead of dropping it.
+            carried = resp.get("chatItem")
+            if not (isinstance(carried, dict) and isinstance(carried.get("chatItem"), dict)):
+                logger.debug("SimpleX: rcvFileComplete for fileId=%s with no deferred item", file_id)
+                return
+            pending = carried
+        if not self._file_ready(file_path):
+            file_path = await self._await_downloaded_file(file_name)
+        if not file_path:
+            # Nothing to attach: deliver the text now rather than losing the message to the timer.
+            logger.warning("SimpleX: fileId=%s completed but no local path was reported (%s)",
+                           file_id, file_name or "unknown name")
+            pending["_hermes_deliver_without_file"] = True
+        item = pending.get("chatItem", {}) or {}
+        file_block = item.get("file")
+        item["file"] = {**(file_block if isinstance(file_block, dict) else {}),
+                        "fileSource": {"filePath": file_path} if file_path else {}}
+        pending["chatItem"] = item
+        await self._safe_handle_chat_item(pending, "SimpleX: error processing deferred file message")
+
+    async def _request_file(self, file_id: int) -> None:
+        """Tell the daemon to fetch an XFTP file, once per fileId.
+
+        ``/freceive`` gets no corrId reply, so it stays fire-and-forget. rcvFileDescrReady and the
+        chat item both ask for the same transfer; de-duplicating keeps the daemon from being told
+        twice."""
+        if file_id in self._requested_files:
+            return
+        self._requested_files.add(file_id)
+        for _ in range(len(self._requested_files) - self._max_requested_files):
+            self._requested_files.pop()
+        await self._send_fire_and_forget(f"/freceive {file_id}")
+
+    async def _defer_file_item(self, chat_item: dict, file_id: int) -> None:
+        """Hold a chat item until its download finishes and re-handle it with the local path.
+
+        Voice notes, images and documents all arrive before their file transfer completes, so the
+        wait applies to every file type — not just audio, which used to be the only deferred case."""
+        logger.info("SimpleX: file %s not yet received, accepting transfer", file_id)
+        self._pending_file_transfers[file_id] = chat_item
+        await self._request_file(file_id)
+        previous = self._pending_file_timeouts.pop(file_id, None)
+        if previous is not None:
+            previous.cancel()
+        self._pending_file_timeouts[file_id] = asyncio.create_task(self._expire_pending_file(file_id))
+
+    async def _expire_pending_file(self, file_id: int) -> None:
+        """Bounded wait: a transfer that never reports completion must not swallow the message."""
+        try:
+            await asyncio.sleep(self._file_wait_seconds)
+        except asyncio.CancelledError:
+            return
+        self._pending_file_timeouts.pop(file_id, None)
+        pending = self._pending_file_transfers.pop(file_id, None)
+        if pending is None:
+            return
+        msg_content = ((pending.get("chatItem", {}) or {}).get("content", {}) or {}).get("msgContent", {}) or {}
+        if not (msg_content.get("text") or "").strip():
+            logger.warning("SimpleX: fileId=%s never completed and carried no text; dropping the item", file_id)
+            return
+        logger.warning("SimpleX: fileId=%s never completed; delivering the message without its attachment", file_id)
+        pending["_hermes_deliver_without_file"] = True
+        await self._safe_handle_chat_item(pending, "SimpleX: error delivering deferred file message")
+
+    async def _await_downloaded_file(self, file_name: str, *, wait: float = 5.0) -> Optional[str]:
+        """Last resort when the daemon reports completion without a path: the download lands in the
+        temp dir under its original name (that is where ``file_path`` points for this daemon)."""
+        if not file_name:
+            return None
+        candidate = Path(tempfile.gettempdir()) / Path(file_name).name
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                if candidate.is_file() and candidate.stat().st_size > 0:
+                    return str(candidate)
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                return None
+            await asyncio.sleep(0.25)
 
     _EVENT_HANDLERS = {
         "contactRequest": _on_contact_request, "rcvFileDescrReady": _on_rcv_file_descr_ready,
@@ -385,16 +529,22 @@ class SimplexAdapter(BasePlatformAdapter):
             ext = Path(file_path).suffix.lower() if file_path else ""
             if not ext and file_info.get("fileName", ""):
                 ext = Path(file_info["fileName"]).suffix.lower()
-            # Voice notes typically arrive before the file finishes downloading; defer until
-            # rcvFileComplete. /freceive gets no corrId reply, so awaiting one would block the loop.
-            if not file_path and _is_audio_ext(ext) and file_id is not None and self._may_receive_file(chat_item):
-                logger.info("SimpleX: voice file %d not yet received, accepting transfer", file_id)
-                self._pending_file_transfers[file_id] = chat_item
-                await self._send_fire_and_forget(f"/freceive {file_id}")
-                return
-            if file_path:
+            if file_path and self._file_ready(file_path):
                 media_urls.append(file_path)
                 media_types.append(_mime_for_ext(ext))
+                if file_id is not None:
+                    self._remember_delivered(chat_item, file_id)
+            elif file_id is not None and self._may_receive_file(chat_item):
+                # The chat item beats the download: images and documents hit this exactly like voice
+                # notes do. Deferring is the only way to keep the attachment instead of silently
+                # delivering a text-only message. ``_hermes_deliver_without_file`` is set when the
+                # transfer timed out or completed without a path — then the text goes out as-is.
+                if self._file_key(chat_item, file_id) in self._delivered_files:
+                    logger.debug("SimpleX: fileId=%s already delivered via rcvFileComplete", file_id)
+                    return
+                if not chat_item.get("_hermes_deliver_without_file"):
+                    await self._defer_file_item(chat_item, file_id)
+                    return
         source = self.build_source(
             chat_id=chat_id, chat_name=chat_name, chat_type="group" if is_group else "dm",
             user_id=sender_id, user_name=sender_name or sender_id)
